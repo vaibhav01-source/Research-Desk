@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { ChevronDown, ExternalLink, FileText, Globe } from 'lucide-react';
+import { ChevronDown, ExternalLink, FileText, Globe, Info } from 'lucide-react';
 import { useState } from 'react';
 import type { SourceLink } from '../types';
 import { MarkdownArticle } from './MarkdownArticle';
@@ -9,6 +9,7 @@ interface SourcesPanelProps {
   searchSummary: string;
   selectedUrl: string;
   scrapedContent: string;
+  searchNotice?: string;
   isSearching: boolean;
   isReading: boolean;
 }
@@ -18,6 +19,7 @@ export function SourcesPanel({
   searchSummary,
   selectedUrl,
   scrapedContent,
+  searchNotice,
   isSearching,
   isReading,
 }: SourcesPanelProps) {
@@ -41,6 +43,19 @@ export function SourcesPanel({
 
   return (
     <div className="space-y-8">
+      {searchNotice && (
+        <div
+          role="note"
+          className="flex items-start gap-3 rounded-lg bg-caution-soft px-4 py-3 text-[13px] leading-relaxed text-ink"
+        >
+          <Info
+            className="mt-0.5 h-4 w-4 shrink-0 text-caution"
+            strokeWidth={1.85}
+          />
+          <span>{searchNotice}</span>
+        </div>
+      )}
+
       {/* Grounded URL links */}
       <section>
         <div className="flex items-baseline justify-between gap-4 pb-3 border-b border-line">

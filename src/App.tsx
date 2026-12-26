@@ -112,6 +112,7 @@ export default function App() {
   const [sources, setSources] = useState<SourceLink[]>([]);
   const [selectedUrl, setSelectedUrl] = useState('');
   const [scrapedContent, setScrapedContent] = useState('');
+  const [searchNotice, setSearchNotice] = useState('');
   const [reportMarkdown, setReportMarkdown] = useState('');
   const [critic, setCritic] = useState<CriticReview | null>(null);
 
@@ -130,6 +131,7 @@ export default function App() {
     sources: SourceLink[];
     selectedUrl: string;
     scrapedContent: string;
+    searchNotice?: string;
     reportMarkdown: string;
     critic: CriticReview | null;
   }>({
@@ -139,6 +141,7 @@ export default function App() {
     sources: [],
     selectedUrl: '',
     scrapedContent: '',
+    searchNotice: undefined,
     reportMarkdown: '',
     critic: null,
   });
@@ -208,6 +211,7 @@ export default function App() {
     setSources([]);
     setSelectedUrl('');
     setScrapedContent('');
+    setSearchNotice('');
     setReportMarkdown('');
     setCritic(null);
     setStatusMessage('');
@@ -266,6 +270,7 @@ export default function App() {
       sources: [],
       selectedUrl: '',
       scrapedContent: '',
+      searchNotice: undefined,
       reportMarkdown: '',
       critic: null,
     };
@@ -299,8 +304,10 @@ export default function App() {
           const links = payload.sources ?? [];
           runDataRef.current.searchSummary = summary;
           runDataRef.current.sources = links;
+          runDataRef.current.searchNotice = payload.notice;
           setSearchSummary(summary);
           setSources(links);
+          setSearchNotice(payload.notice ?? '');
         } else if (payload.step === 'read') {
           const sel = payload.selectedUrl ?? '';
           const notes = payload.content ?? '';
@@ -354,6 +361,7 @@ export default function App() {
           sources: snapshot.sources,
           selectedUrl: snapshot.selectedUrl,
           scrapedContent: snapshot.scrapedContent,
+          searchNotice: snapshot.searchNotice,
           reportMarkdown: snapshot.reportMarkdown,
           critic: snapshot.critic,
         };
@@ -440,6 +448,7 @@ export default function App() {
     setSources(record.sources);
     setSelectedUrl(record.selectedUrl);
     setScrapedContent(record.scrapedContent);
+    setSearchNotice(record.searchNotice ?? '');
     setReportMarkdown(record.reportMarkdown);
     setCritic(record.critic);
     setSteps({
@@ -959,6 +968,7 @@ export default function App() {
                       searchSummary={searchSummary}
                       selectedUrl={selectedUrl}
                       scrapedContent={scrapedContent}
+                      searchNotice={searchNotice}
                       isSearching={isSearching}
                       isReading={isReading}
                     />

@@ -39,6 +39,7 @@ export interface ResearchRecord {
   scrapedContent: string;
   reportMarkdown: string;
   critic: CriticReview | null;
+  searchNotice?: string;
 }
 
 export interface SSEventPayload {
@@ -50,4 +51,5 @@ export interface SSEventPayload {
   critic?: CriticReview;
   durationMs?: number;
   message?: string;
+  notice?: string;
 }

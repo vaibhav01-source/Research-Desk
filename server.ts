@@ -113,15 +113,48 @@ function depthConfig(depth: Depth) {
   }
 }
 
+function extractErrorInfo(err: unknown): { statusCode?: number; code?: string; message: string } {
+  const e = err as {
+    statusCode?: number;
+    name?: string;
+    message?: string;
+    ['data$']?: { error?: { code?: string; message?: string } };
+  };
+  const statusCode = typeof e?.statusCode === 'number' ? e.statusCode : undefined;
+  const nestedError = e?.['data$']?.error;
+  const code = nestedError?.code || e?.name;
+  const message =
+    nestedError?.message ||
+    (err instanceof Error ? err.message : String(err)) ||
+    'Unknown error';
+  return { statusCode, code, message };
+}
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const { statusCode, code, message } = extractErrorInfo(err);
+  if (statusCode === 429) return true;
+  if (code === 'too_many_requests' || code === 'RateLimitError') return true;
+  return (
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.includes('too_many_requests') ||
+    message.includes('exceeded your current quota')
+  );
+}
+
 function formatFriendlyError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('401') || raw.includes('403')) {
+  const { statusCode, message } = extractErrorInfo(err);
+  if (
+    statusCode === 401 ||
+    statusCode === 403 ||
+    message.includes('PERMISSION_DENIED') ||
+    message.includes('API_KEY_INVALID')
+  ) {
     return 'API key authentication failed. Please verify GEMINI_API_KEY in Settings > Secrets.';
   }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
-    return 'API quota reached. Please wait a moment and try again.';
+  if (isQuotaOrRateLimitError(err)) {
+    return 'API quota reached for this request. Please check your plan and billing key in Settings > Secrets.';
   }
-  return raw || 'An unexpected error occurred during research.';
+  return message || 'An unexpected error occurred during research.';
 }
 
 async function createApp() {
@@ -145,8 +178,10 @@ async function createApp() {
     res.flushHeaders?.();
 
     let closed = false;
-    req.on('close', () => {
-      closed = true;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+      }
     });
 
     const emit = (event: string, data: unknown) => {
@@ -168,39 +203,78 @@ async function createApp() {
     try {
       const ai = getAI();
 
-      // Step 1 — Search
+      const fastModel = 'gemini-3.5-flash-lite';
+      const writerModel = depth === 'deep' ? 'gemini-helium' : 'gemini-3.5-flash-lite';
+
+      // Step 1 — Search (with fast-fail handling if search grounding hits 429 quota)
       currentStep = 'search';
       let stepStart = Date.now();
       emit('step', { step: 'search', status: 'running' });
 
-      const searchInteraction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction:
-          'You are a diligent research analyst. Search the web for recent, reliable, authoritative information. Provide a crisp, factual research brief summarizing the most important facts, figures, dates, and perspectives found. Include markdown links to key sources where relevant.',
-        input: `Find recent, reliable, and detailed information about: ${topic}`,
-        tools: [{ type: 'google_search' }],
-        generation_config: { thinking_level: cfg.thinking },
-        store: false,
-      });
+      let searchSummary = '';
+      let extractedSources: SourceLink[] = [];
+      let searchNotice: string | undefined;
 
-      if (closed) return;
+      try {
+        const searchInteraction = await ai.interactions.create(
+          {
+            model: fastModel,
+            system_instruction:
+              'You are a diligent research analyst. Search the web for recent, reliable, authoritative information. Provide a crisp, factual research brief summarizing the most important facts, figures, dates, and perspectives found. Include markdown links to key sources where relevant.',
+            input: `Find recent, reliable, and detailed information about: ${topic}`,
+            tools: [{ type: 'google_search' }],
+            store: false,
+          },
+          { retries: { strategy: 'none' }, timeout_ms: 20000 }
+        );
 
-      const searchSummary =
-        searchInteraction.output_text?.trim() ||
-        'No detailed summary was returned from search.';
-      const extractedSources = extractUrlCitations(
-        searchInteraction as Parameters<typeof extractUrlCitations>[0]
-      ).slice(0, cfg.maxSources);
+        if (closed) return;
+
+        searchSummary =
+          searchInteraction.output_text?.trim() ||
+          'No detailed summary was returned from search.';
+        extractedSources = extractUrlCitations(
+          searchInteraction as Parameters<typeof extractUrlCitations>[0]
+        ).slice(0, cfg.maxSources);
+      } catch (searchErr) {
+        if (!isQuotaOrRateLimitError(searchErr)) {
+          throw searchErr;
+        }
+        const info = extractErrorInfo(searchErr);
+        console.warn(
+          `[research:search] Live web search unavailable (${info.statusCode ?? info.code ?? '429'}); continuing with model knowledge.`
+        );
+        searchNotice =
+          'Live Google Search grounding reached its API quota (429), so this report was researched using Gemini’s built-in knowledge without live web URLs. To enable live web citations, attach a billing-enabled key in Settings > Secrets.';
+
+        const fallbackSearch = await ai.interactions.create(
+          {
+            model: fastModel,
+            system_instruction:
+              'You are a diligent research analyst. Provide a concise, balanced, factual research brief (around 250–350 words) covering core concepts, major developments, key trade-offs, and notable figures or organizations. Do NOT invent URLs or pretend to have browsed the live web.',
+            input: `Compile a focused research brief about: ${topic}`,
+            store: false,
+          },
+          { timeout_ms: 30000 }
+        );
+
+        if (closed) return;
+
+        searchSummary =
+          fallbackSearch.output_text?.trim() ||
+          'No detailed summary was returned.';
+      }
 
       emit('step', {
         step: 'search',
         status: 'done',
         content: searchSummary,
         sources: extractedSources,
+        notice: searchNotice,
         durationMs: Date.now() - stepStart,
       });
 
-      // Step 2 — Read top source
+      // Step 2 — Read top source (or deepen analysis when no live URL is available)
       currentStep = 'read';
       stepStart = Date.now();
       emit('step', { step: 'read', status: 'running' });
@@ -211,24 +285,41 @@ async function createApp() {
 
       if (selectedUrl) {
         try {
-          const readInteraction = await ai.interactions.create({
-            model: 'gemini-helium',
-            system_instruction:
-              'You are a careful technical reader. Extract the most informative facts, concrete figures, technical claims, and notable quotes or nuances from the referenced webpage. Format clearly with short headings and bullet points in Markdown. If the page cannot be accessed directly, note that briefly and provide no fabricated quotes.',
-            input: `Read and extract deeper insights relevant to "${topic}" from this URL: ${selectedUrl}`,
-            tools: [{ type: 'url_context' }],
-            generation_config: { thinking_level: 'minimal' },
-            store: false,
-          });
+          const readInteraction = await ai.interactions.create(
+            {
+              model: fastModel,
+              system_instruction:
+                'You are a careful technical reader. Extract the most informative facts, concrete figures, technical claims, and notable quotes or nuances from the referenced webpage. Format clearly with short headings and bullet points in Markdown. If the page cannot be accessed directly, note that briefly and provide no fabricated quotes.',
+              input: `Read and extract deeper insights relevant to "${topic}" from this URL: ${selectedUrl}`,
+              tools: [{ type: 'url_context' }],
+              store: false,
+            },
+            { retries: { strategy: 'none' }, timeout_ms: 20000 }
+          );
           scrapedContent =
             readInteraction.output_text?.trim() ||
             'The page returned limited readable content.';
-        } catch {
+        } catch (readErr) {
+          const info = extractErrorInfo(readErr);
+          console.warn(
+            `[research:read] URL context skipped (${info.statusCode ?? info.code ?? 'error'}).`
+          );
           scrapedContent = `Could not directly extract full text from ${selectedUrl} (site may restrict automated reading). The writer will synthesize directly from the grounded search results.`;
         }
       } else {
+        const deepNotes = await ai.interactions.create(
+          {
+            model: fastModel,
+            system_instruction:
+              'You are a technical research analyst. Expand concisely (~200–300 words) on the research brief by covering underlying mechanisms, practical constraints, adoption barriers, opposing viewpoints, and open questions in Markdown bullet points. Do NOT invent URLs or citations.',
+            input: `Topic: ${topic}\n\nInitial research brief:\n${searchSummary}\n\nProvide concise deeper analytical notes to strengthen the final report.`,
+            store: false,
+          },
+          { timeout_ms: 30000 }
+        );
         scrapedContent =
-          'No external URL was returned for direct page reading. The writer will synthesize directly from the grounded search findings.';
+          deepNotes.output_text?.trim() ||
+          'Deeper analytical notes could not be generated.';
       }
 
       if (closed) return;
@@ -250,10 +341,9 @@ async function createApp() {
         ? extractedSources
             .map((s, i) => `${i + 1}. [${s.title}](${s.url})`)
             .join('\n')
-        : 'No verified external URLs returned.';
+        : 'No live web URLs were retrieved for this run (synthesized from Gemini knowledge base).';
 
-      const writerInteraction = await ai.interactions.create({
-        model: 'gemini-helium',
+      const writerParams = {
         system_instruction: `You are an expert editorial research writer. Write a ${cfg.label} in clean Markdown. Be strictly factual, nuanced, clear, and well-structured. Never invent URLs or statistics that are not supported by the research gathered.
 
 Required Markdown structure:
@@ -269,20 +359,43 @@ Present well-explained numbered subsections (### 1. ..., ### 2. ..., etc.) with 
 Synthesize the core takeaway and what to watch next.
 
 ## Sources
-List the verified source URLs as clickable Markdown links.`,
+${extractedSources.length ? 'List the verified source URLs as clickable Markdown links.' : 'State clearly that live web search URLs were unavailable for this run and the synthesis drew on built-in model knowledge rather than live citations. Do not fabricate URLs.'}`,
         input: `Topic: ${topic}
 
-SEARCH RESULTS:
+SEARCH / RESEARCH BRIEF:
 ${searchSummary}
 
-DETAILED PAGE NOTES (${selectedUrl || 'N/A'}):
+DETAILED NOTES (${selectedUrl || 'Analytical expansion'}):
 ${scrapedContent}
 
 VERIFIED SOURCE LINKS:
 ${sourcesBlock}`,
-        generation_config: { thinking_level: cfg.thinking },
-        store: false,
-      });
+        store: false as const,
+      };
+
+      let writerInteraction;
+      try {
+        writerInteraction = await ai.interactions.create(
+          {
+            model: writerModel,
+            ...writerParams,
+            ...(writerModel === 'gemini-helium'
+              ? { generation_config: { thinking_level: cfg.thinking } }
+              : {}),
+          },
+          { timeout_ms: 45000 }
+        );
+      } catch (writerErr) {
+        if (writerModel === fastModel) throw writerErr;
+        const info = extractErrorInfo(writerErr);
+        console.warn(
+          `[research:write] Falling back to ${fastModel} (${info.statusCode ?? info.code ?? 'error'}).`
+        );
+        writerInteraction = await ai.interactions.create(
+          { model: fastModel, ...writerParams },
+          { timeout_ms: 45000 }
+        );
+      }
 
       if (closed) return;
 
@@ -302,42 +415,44 @@ ${sourcesBlock}`,
       stepStart = Date.now();
       emit('step', { step: 'review', status: 'running' });
 
-      const criticInteraction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction:
-          'You are a sharp, fair, and constructive research editor and critic. Evaluate the report strictly on factual grounding, clarity, structural rigor, and missing counter-perspectives. Score from 1 to 10 (be realistic — strong reports typically score 7–9, rarely 10). Provide 3 concrete strengths, 3 actionable areas to improve, and a crisp one-line verdict.',
-        input: `Evaluate this research report:\n\n${reportMarkdown}`,
-        generation_config: { thinking_level: 'low' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              score: {
-                type: 'integer',
-                description: 'Integer score from 1 to 10.',
+      const criticInteraction = await ai.interactions.create(
+        {
+          model: fastModel,
+          system_instruction:
+            'You are a sharp, fair, and constructive research editor and critic. Evaluate the report strictly on factual grounding, clarity, structural rigor, and missing counter-perspectives. Score from 1 to 10 (be realistic — strong reports typically score 7–9, rarely 10). Provide 3 concrete strengths, 3 actionable areas to improve, and a crisp one-line verdict.',
+          input: `Evaluate this research report:\n\n${reportMarkdown}`,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                score: {
+                  type: 'integer',
+                  description: 'Integer score from 1 to 10.',
+                },
+                strengths: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '2 to 4 concrete strengths.',
+                },
+                improvements: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '2 to 4 specific areas to improve.',
+                },
+                verdict: {
+                  type: 'string',
+                  description: 'A sharp, one-line editorial verdict.',
+                },
               },
-              strengths: {
-                type: 'array',
-                items: { type: 'string' },
-                description: '2 to 4 concrete strengths.',
-              },
-              improvements: {
-                type: 'array',
-                items: { type: 'string' },
-                description: '2 to 4 specific areas to improve.',
-              },
-              verdict: {
-                type: 'string',
-                description: 'A sharp, one-line editorial verdict.',
-              },
+              required: ['score', 'strengths', 'improvements', 'verdict'],
             },
-            required: ['score', 'strengths', 'improvements', 'verdict'],
           },
+          store: false,
         },
-        store: false,
-      });
+        { timeout_ms: 30000 }
+      );
 
       if (closed) return;
 
@@ -391,7 +506,10 @@ ${sourcesBlock}`,
 
       emit('complete', { totalDurationMs: Date.now() - pipelineStart });
     } catch (err) {
-      console.error(`[research:${currentStep}]`, err);
+      const info = extractErrorInfo(err);
+      console.error(
+        `[research:${currentStep}] Failed (${info.statusCode ?? info.code ?? 'error'}): ${info.message}`
+      );
       emit('error', {
         step: currentStep,
         message: formatFriendlyError(err),
